@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Weather — Quick Compare</title>
+  <meta name="description" content="Enter one or more cities to see current weather and a short forecast. Uses Open‑Meteo (no API key)." />
+  <meta name="theme-color" content="#0b0f19" />
+  <style>
+    :root{--bg:#0b0f19;--card:#111827;--muted:#9ca3af;--text:#e5e7eb;--brand:#60a5fa;--ring:0 0 0 3px rgba(96,165,250,.35)}
+    :root.light{--bg:#f8fafc;--card:#ffffff;--muted:#6b7280;--text:#0f172a;--brand:#1d4ed8}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,Inter,Ubuntu,Helvetica,Arial}
+    header{position:sticky;top:0;z-index:10;background:linear-gradient(var(--bg),rgba(0,0,0,.6));backdrop-filter:blur(6px);border-bottom:1px solid rgba(255,255,255,.08)}
+    .wrap{max-width:1100px;margin:0 auto;padding:20px}
+    h1{margin:0 0 8px;font-size:28px}
+    .muted{color:var(--muted)}
+    .row{display:flex;gap:10px;flex-wrap:wrap}
+    input[type=text]{flex:1;min-width:220px;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.15);background:var(--card);color:var(--text)}
+    .btn{padding:10px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.18);background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(0,0,0,.05));color:var(--text);cursor:pointer}
+    .btn.primary{border-color:transparent;background:linear-gradient(135deg,var(--brand),#22d3ee);color:#fff}
+    .btn:hover{box-shadow:var(--ring)}
+    .pill{padding:4px 8px;border-radius:999px;background:rgba(255,255,255,.08);font-size:12px}
+    main{max-width:1100px;margin:0 auto;padding:20px}
+    .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+    @media (max-width:980px){.grid{grid-template-columns:1fr 1fr}}
+    @media (max-width:680px){.grid{grid-template-columns:1fr}}
+    .card{background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(0,0,0,.02));border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:16px}
+    .card h3{margin:0 0 4px}
+    .big{font-size:42px;font-weight:700}
+    .row-split{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .list{display:flex;gap:8px;flex-wrap:wrap}
+    .toggle{width:46px;height:26px;border-radius:999px;background:rgba(255,255,255,.15);position:relative;cursor:pointer;border:1px solid rgba(255,255,255,.2)}
+    .knob{position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:999px;background:#fff;transition:left .2s}
+    :root.light .knob{left:22px}
+    canvas{width:100%;height:80px}
+    footer{padding:30px 20px;color:var(--muted);border-top:1px solid rgba(255,255,255,.08)}
+  </style>
+  <script>
+    // Theme toggle
+    const savedTheme = localStorage.getItem('theme');
+    if(savedTheme === 'light'){ document.documentElement.classList.add('light') }
+    function toggleTheme(){
+      document.documentElement.classList.toggle('light');
+      localStorage.setItem('theme', document.documentElement.classList.contains('light') ? 'light' : 'dark');
+    }
+
+    // Units toggle (C/F) — default C
+    let useF = false;
+    function toggleUnits(){ useF = !useF; renderAll(); }
+    function fmtTempC(c){ return useF ? Math.round(c*9/5+32)+"°F" : Math.round(c)+"°C" }
+
+    // In-memory store of city weather results
+    const store = { cards: [] };
+
+    const WMAP = {
+      0:"Clear sky",1:"Mainly clear",2:"Partly cloudy",3:"Overcast",
+      45:"Fog",48:"Depositing rime fog",
+      51:"Light drizzle",53:"Drizzle",55:"Dense drizzle",
+      56:"Freezing drizzle",57:"Freezing drizzle (dense)",
+      61:"Light rain",63:"Rain",65:"Heavy rain",
+      66:"Freezing rain",67:"Freezing rain (heavy)",
+      71:"Light snow",73:"Snow",75:"Heavy snow",
+      77:"Snow grains",
+      80:"Rain showers",81:"Moderate showers",82:"Violent showers",
+      85:"Snow showers",86:"Snow showers (heavy)",
+      95:"Thunderstorm",96:"Thunderstorm w/ hail",99:"Thunderstorm w/ heavy hail"
+    };
+
+    async function geocode(city){
+      const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`;
+      const r = await fetch(url);
+      if(!r.ok) throw new Error('Geocoding failed');
+      const data = await r.json();
+      if(!data.results || !data.results.length) throw new Error('City not found');
+      const g = data.results[0];
+      return { name: `${g.name}${g.admin1? ', '+g.admin1:''}, ${g.country_code}`, lat: g.latitude, lon: g.longitude };
+    }
+
+    async function fetchWeather(lat,lon){
+      const params = new URLSearchParams({
+        latitude: lat, longitude: lon,
+        current: 'temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code',
+        daily: 'temperature_2m_max,temperature_2m_min,precipitation_sum',
+        hourly: 'temperature_2m',
+        timezone: 'auto'
+      });
+      const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+      const r = await fetch(url);
+      if(!r.ok) throw new Error('Weather fetch failed');
+      return await r.json();
+    }
+
+    async function addCity(city){
+      const ui = document.getElementById('status');
+      try{
+        ui.textContent = `Looking up ${city}…`;
+        const g = await geocode(city);
+        ui.textContent = `Fetching weather for ${g.name}…`;
+        const w = await fetchWeather(g.lat,g.lon);
+        store.cards.push({ id: crypto.randomUUID(), city: g.name, lat: g.lat, lon: g.lon, data: w });
+        ui.textContent = '';
+        renderAll();
+      }catch(e){
+        ui.textContent = e.message;
+      }
+    }
+
+    function removeCard(id){
+      store.cards = store.cards.filter(c=> c.id!==id);
+      renderAll();
+    }
+
+    function renderAll(){
+      const grid = document.getElementById('grid');
+      grid.innerHTML = '';
+      store.cards.forEach(c=> grid.append(makeCard(c)));
+      renderCompare();
+    }
+
+    function makeCard(card){
+      const d = card.data;
+      const cur = d.current;
+      const daily = d.daily;
+
+      const el = document.createElement('div');
+      el.className = 'card';
+
+      const title = document.createElement('div');
+      title.className = 'row-split';
+      const h = document.createElement('h3'); h.textContent = card.city;
+      const del = document.createElement('button'); del.className='btn'; del.textContent='Remove'; del.onclick=()=>removeCard(card.id);
+      title.append(h,del);
+
+      const temp = document.createElement('div'); temp.className='big'; temp.textContent = fmtTempC(cur.temperature_2m);
+      const sub = document.createElement('div'); sub.className='muted'; sub.textContent = `${WMAP[cur.weather_code]||'—'} · Humidity ${cur.relative_humidity_2m}% · Wind ${Math.round(cur.wind_speed_10m)} km/h`;
+
+      // Daily hi/lo row
+      const days = document.createElement('div'); days.className='list';
+      for(let i=0;i<Math.min(5, daily.time.length);i++){
+        const item = document.createElement('span'); item.className='pill';
+        const date = new Date(daily.time[i]);
+        const lbl = date.toLocaleDateString(undefined,{weekday:'short'});
+        item.textContent = `${lbl}: ${fmtTempC(daily.temperature_2m_max[i])} / ${fmtTempC(daily.temperature_2m_min[i])}`;
+        days.append(item);
+      }
+
+      // Tiny sparkline of next 24h temps
+      const cv = document.createElement('canvas'); cv.width=600; cv.height=100;
+      requestAnimationFrame(()=> drawSparkline(cv, d.hourly.time.slice(0,24), d.hourly.temperature_2m.slice(0,24)));
+
+      el.append(title,temp,sub,days,cv);
+      return el;
+    }
+
+    function drawSparkline(canvas, times, tempsC){
+      const ctx = canvas.getContext('2d');
+      const w = canvas.width, h = canvas.height;
+      ctx.clearRect(0,0,w,h);
+      const temps = useF ? tempsC.map(c=> c*9/5+32) : tempsC.slice();
+      const min = Math.min(...temps), max = Math.max(...temps);
+      const x = i=> (i/(temps.length-1))* (w-20) + 10;
+      const y = t=> h-10 - ( (t-min)/(max-min||1) )*(h-20);
+      ctx.lineWidth = 2; ctx.beginPath();
+      temps.forEach((t,i)=>{ const X=x(i), Y=y(t); i? ctx.lineTo(X,Y) : ctx.moveTo(X,Y) });
+      ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--brand');
+      ctx.stroke();
+      // axis labels
+      ctx.fillStyle = getComputedStyle(document.body).color;
+      ctx.font = '12px system-ui';
+      ctx.fillText((useF? '°F':'°C')+` next 24h`, 10, 12);
+    }
+
+    function renderCompare(){
+      const host = document.getElementById('compare');
+      host.innerHTML = '';
+      if(store.cards.length < 2){
+        const p = document.createElement('p'); p.className='muted'; p.textContent = 'Add 2+ cities to compare them side by side.'; host.append(p); return;
+      }
+
+      const tbl = document.createElement('table');
+      tbl.style.width='100%'; tbl.style.borderCollapse='collapse';
+      const head = tbl.createTHead().insertRow();
+      head.insertCell().textContent = 'Metric';
+      store.cards.forEach(c=>{ const th=head.insertCell(); th.textContent=c.city; });
+
+      function row(lbl, values){
+        const tr = tbl.insertRow();
+        const k = tr.insertCell(); k.textContent=lbl; k.style.color='var(--muted)';
+        values.forEach(v=>{ const td=tr.insertCell(); td.textContent=v; td.style.padding='6px 0'; });
+      }
+
+      // current temps
+      row('Temp (now)', store.cards.map(c=> fmtTempC(c.data.current.temperature_2m)));
+      row('Condition', store.cards.map(c=> WMAP[c.data.current.weather_code]||'—'));
+      row('Humidity', store.cards.map(c=> c.data.current.relative_humidity_2m + '%'));
+      row('Wind', store.cards.map(c=> Math.round(c.data.current.wind_speed_10m) + ' km/h'));
+
+      // today hi/lo
+      row('Today High', store.cards.map(c=> fmtTempC(c.data.daily.temperature_2m_max[0])));
+      row('Today Low', store.cards.map(c=> fmtTempC(c.data.daily.temperature_2m_min[0])));
+
+      host.append(tbl);
+    }
+
+    // Wire up UI
+    document.addEventListener('DOMContentLoaded', ()=>{
+      document.getElementById('addBtn').onclick = ()=>{
+        const val = document.getElementById('city').value.trim();
+        if(!val) return;
+        // allow comma-separated input to add multiple at once
+        val.split(',').map(s=>s.trim()).filter(Boolean).forEach(addCity);
+        document.getElementById('city').value = '';
+      };
+      document.getElementById('clearBtn').onclick = ()=>{ store.cards=[]; renderAll(); };
+      document.getElementById('themeToggle').onclick = toggleTheme;
+      document.getElementById('unitToggle').onclick = toggleUnits;
+
+      // Prefill example
+      addCity('Phoenix');
+    });
+  </script>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <div class="row" style="align-items:center;justify-content:space-between">
+        <div>
+          <h1>Weather — Quick Compare</h1>
+          <div class="muted">Enter one or more cities (comma‑separated). No API key needed.</div>
+        </div>
+        <div class="row">
+          <div class="toggle" id="themeToggle" title="Toggle theme"><div class="knob"></div></div>
+          <button class="btn" id="unitToggle" title="Toggle °C/°F">°C / °F</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="city" type="text" placeholder="e.g., Phoenix, London, Tokyo"/>
+        <button class="btn primary" id="addBtn">Add city</button>
+        <button class="btn" id="clearBtn">Clear</button>
+      </div>
+      <div id="status" class="muted" style="margin-top:6px;height:20px"></div>
+    </div>
+  </header>
+
+  <main>
+    <section class="wrap">
+      <h2 style="margin:0 0 10px">Cities</h2>
+      <div id="grid" class="grid"></div>
+    </section>
+
+    <section class="wrap">
+      <div class="row-split" style="margin-bottom:8px"><h2 style="margin:0">Compare</h2><span class="pill">Current + today overview</span></div>
+      <div id="compare" class="card"></div>
+    </section>
+  </main>
+
+  <footer class="wrap"><footer>
+    Built with vanilla HTML/CSS/JS · Data by Open‑Meteo · <span class="muted">Dark‑mode and °C/°F toggles included.</span>
+  </footer></footer>
+</body>
+</html>
